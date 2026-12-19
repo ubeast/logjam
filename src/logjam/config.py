@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     # 5000/request is fine and cuts round-trips 5x.
     arcgis_page_size: int = 5000
     http_timeout_s: float = 60.0
+    # PortWatch sometimes rejects good queries for a while; retry before failing.
+    http_attempts: int = 5
+    http_retry_wait_s: float = 10.0     # doubles after each failed attempt
 
     # --- GDELT (news-attention signal) -----------------------------------
     # DOC 2.0 API: free, no key, but rate-limits hard (HTTP 429) and only serves

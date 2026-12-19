@@ -109,8 +109,9 @@ and `_geo.py` (basemap + `map_point` for the map figures).
 
 `.github/workflows/refresh.yml` (weekly PortWatch) and `ais-sample.yml`
 (4×/day AIS) share a `concurrency: group: logjam-store` so they never race for
-the DuckDB file. The `data/logjam.duckdb` file is the **state store between
-runs** — git-ignored for local dev, `actions/cache` in CI so history accumulates
-without committing the binary.
+the DuckDB file. `data/logjam.duckdb` is the **state store between runs**:
+git-ignored, and kept in CI as an asset on the `data-store` release
+(`scripts/ci/store.sh`), with a short-lived artifact as a spare. Each workflow
+re-enables itself so GitHub doesn't switch its schedule off for inactivity.
 
 Method and limitations for everything the tool produces: `docs/METHODOLOGY.md`.
