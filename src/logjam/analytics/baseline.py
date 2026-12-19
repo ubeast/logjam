@@ -49,23 +49,45 @@ def robust_z_series(series: pd.DataFrame, window: int, min_obs: int) -> pd.DataF
     return out.dropna(subset=["expected", "robust_z"])
 
 
+# Selects one batch of entities. All of an entity's series land in the same
+# batch, so each rolling window sees its whole history.
+_IN_BATCH = "hash({alias}entity_id) % ? = ?"
+
+
 def compute_baselines(con: duckdb.DuckDBPyConnection) -> int:
     """Recompute the ``baseline`` table from scratch. Returns rows written.
 
-    Performance: this pulls the whole ``observation`` table into pandas. At a
-    few million rows that is a couple of seconds and a few hundred MB. If the
-    table grows past ~50M rows (e.g. after adding vessel-level AIS), push this
-    into DuckDB window functions or process per entity_type in chunks.
+    Performance: entities are processed in ``settings.baseline_batches`` groups,
+    so only one group's rows are in pandas at a time. The whole replacement is
+    one transaction: a failure leaves the previous baseline in place.
     """
+    batches = settings.baseline_batches
+    total = 0
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute("DELETE FROM baseline")
+        for batch in range(batches):
+            total += _compute_batch(con, batches, batch)
+            _fill_yoy_baseline(con, batches, batch)
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return total
+
+
+def _compute_batch(con: duckdb.DuckDBPyConnection, batches: int, batch: int) -> int:
+    """Insert the trailing baseline for one batch of entities. Returns rows written."""
     obs = con.execute(
-        """
+        f"""
         SELECT entity_type, entity_id, metric, obs_date AS date, value
         FROM observation
+        WHERE {_IN_BATCH.format(alias="")}
         ORDER BY entity_type, entity_id, metric, obs_date
-        """
+        """,
+        [batches, batch],
     ).df()
     if obs.empty:
-        con.execute("DELETE FROM baseline")
         return 0
 
     window = settings.baseline_window_days
@@ -110,8 +132,6 @@ def compute_baselines(con: duckdb.DuckDBPyConnection) -> int:
 
     con.register("staged_baseline", result)
     try:
-        con.execute("BEGIN TRANSACTION")
-        con.execute("DELETE FROM baseline")
         con.execute(
             """
             INSERT INTO baseline
@@ -122,19 +142,13 @@ def compute_baselines(con: duckdb.DuckDBPyConnection) -> int:
             FROM staged_baseline
             """
         )
-        con.execute("COMMIT")
-    except Exception:
-        con.execute("ROLLBACK")
-        raise
     finally:
         con.unregister("staged_baseline")
-
-    _fill_yoy_baseline(con)
     return len(result)
 
 
-def _fill_yoy_baseline(con: duckdb.DuckDBPyConnection) -> None:
-    """Fill the year-over-year columns on ``baseline`` in a single SQL pass.
+def _fill_yoy_baseline(con: duckdb.DuckDBPyConnection, batches: int, batch: int) -> None:
+    """Fill the year-over-year columns on one batch of ``baseline`` rows.
 
     For each baseline row, ``expected_yoy`` is the median observed value in a
     +/- ``yoy_halfwidth_days`` window centred ``yoy_lag_days`` before that row's
@@ -142,15 +156,14 @@ def _fill_yoy_baseline(con: duckdb.DuckDBPyConnection) -> None:
     NULL YoY columns.
 
     Performance: this is a range self-join of ``observation`` (millions of rows)
-    against ``baseline``. On a weekly refresh that is a few seconds to low tens
-    of seconds; it is the heaviest single statement in the pipeline.
+    against ``baseline``, which is why it is done a batch at a time.
     """
     lag = settings.yoy_lag_days
     hw = settings.yoy_halfwidth_days
     min_obs = settings.yoy_min_observations
 
     con.execute(
-        """
+        f"""
         UPDATE baseline b
         SET expected_yoy = sub.med,
             n_obs_yoy    = sub.n,
@@ -167,6 +180,7 @@ def _fill_yoy_baseline(con: duckdb.DuckDBPyConnection) -> None:
              AND o.entity_id   = b2.entity_id
              AND o.metric      = b2.metric
              AND o.obs_date BETWEEN b2.obs_date - ? AND b2.obs_date - ?
+            WHERE {_IN_BATCH.format(alias="b2.")} AND {_IN_BATCH.format(alias="o.")}
             GROUP BY 1, 2, 3, 4
             HAVING count(*) >= ?
         ) sub
@@ -175,5 +189,5 @@ def _fill_yoy_baseline(con: duckdb.DuckDBPyConnection) -> None:
           AND b.metric      = sub.metric
           AND b.obs_date    = sub.obs_date
         """,
-        [lag + hw, lag - hw, min_obs],
+        [lag + hw, lag - hw, batches, batch, batches, batch, min_obs],
     )
