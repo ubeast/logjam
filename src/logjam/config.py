@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # layer's maxRecordCount is 1000 but it honours maxRecordCountFactor, so
     # 5000/request is fine and cuts round-trips 5x.
     arcgis_page_size: int = 5000
+    # The baseline step handles this many groups of entities one at a time, to
+    # limit memory: all at once needed about 20 GB, more than a CI runner has.
+    # More batches use less memory and take a little longer.
+    baseline_batches: int = 16
     http_timeout_s: float = 60.0
     # PortWatch sometimes rejects good queries for a while; retry before failing.
     http_attempts: int = 5
