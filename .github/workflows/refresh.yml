@@ -16,6 +16,14 @@ concurrency:
   group: logjam-store        # don't race the AIS sampler for the DuckDB file
   cancel-in-progress: false
 
+permissions:
+  contents: write   # save the database to a release
+  actions: write    # keep the schedule alive
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
 jobs:
   refresh:
     runs-on: ubuntu-latest
@@ -28,15 +36,8 @@ jobs:
       - name: Sync deps
         run: uv sync --extra dev
 
-      # The committed DuckDB file is the state store between runs. It is
-      # git-ignored for local dev; in CI we cache it instead so history
-      # accumulates without bloating the repo.
       - name: Restore database
-        uses: actions/cache@v4
-        with:
-          path: data/logjam.duckdb
-          key: logjam-db-${{ github.run_id }}
-          restore-keys: logjam-db-
+        run: scripts/ci/store.sh restore
 
       - name: Refresh
         run: uv run python scripts/refresh.py ${{ inputs.full && '--full' || '' }}
@@ -47,3 +48,18 @@ jobs:
         with:
           name: signals
           path: opportunities.txt
+
+      - name: Save database
+        run: scripts/ci/store.sh save
+      # Spare copy, in case an upload to the release is ever interrupted.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: logjam-db-backup
+          path: data/logjam.duckdb
+          retention-days: 14
+
+      # GitHub switches schedules off after 60 days without repository activity.
+      # Re-enabling the workflow through the API resets that timer.
+      - name: Keep the schedule alive
+        if: always()
+        run: gh api -X PUT "repos/$GH_REPO/actions/workflows/refresh.yml/enable"

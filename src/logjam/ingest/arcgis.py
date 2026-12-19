@@ -8,12 +8,41 @@ that loop.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from typing import Any
 
 import httpx
 
 from logjam.config import settings
+
+
+def _fetch_page(client: httpx.Client, url: str, params: dict[str, str | int]) -> dict[str, Any]:
+    """Get one page, retrying failures that tend to clear on their own.
+
+    Retries connection problems, HTTP 429 and 5xx, and ArcGIS error payloads:
+    PortWatch has returned "Cannot perform query" for queries that worked later.
+    """
+    for attempt in range(1, settings.http_attempts + 1):
+        last = attempt == settings.http_attempts
+        try:
+            resp = client.get(url, params=params)
+            resp.raise_for_status()
+            payload: dict[str, Any] = resp.json()
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            if last or (code < 500 and code != 429):
+                raise
+        except httpx.TransportError:
+            if last:
+                raise
+        else:
+            if "error" not in payload:
+                return payload
+            if last:
+                raise RuntimeError(f"ArcGIS error from {url}: {payload['error']}")
+        time.sleep(settings.http_retry_wait_s * 2 ** (attempt - 1))
+    raise ValueError("http_attempts must be at least 1")
 
 
 def query_all(
@@ -56,12 +85,7 @@ def query_all(
                 "returnGeometry": "false",
                 "f": "json",
             }
-            resp = client.get(url, params=params)
-            resp.raise_for_status()
-            payload = resp.json()
-
-            if "error" in payload:
-                raise RuntimeError(f"ArcGIS error from {url}: {payload['error']}")
+            payload = _fetch_page(client, url, params)
 
             features = payload.get("features", [])
             for feat in features:
